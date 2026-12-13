@@ -22,6 +22,13 @@
     A plain map's values come back packed at the value size; a per-CPU
     map's at `nr_possible_cpus` consecutive slots of
     `round_up(value_size, 8)` bytes each ([`percpu_slot`]).
+
+    The kernel sizes every copy by the map's own key and value sizes,
+    never by the caller's buffers. So each call first asks the map what it
+    is (one `BPF_OBJ_GET_INFO_BY_FD`) and refuses, with
+    [`io::ErrorKind::InvalidInput`], sizes that are not the map's: a
+    per-CPU map read as a plain one, or a pin left by a build whose key or
+    value struct has since changed size.
 */
 
 use std::cell::RefCell;
@@ -32,7 +39,7 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use aya::Pod;
-use aya::maps::Map;
+use aya::maps::{Map, MapType};
 use aya::util::nr_cpus;
 use libc::{c_long, c_uint, c_void};
 
@@ -54,6 +61,15 @@ const CHUNK_MAX: u32 = 1 << 16;
 */
 const VALUES_BUDGET: usize = 8 << 20;
 
+/// The map types whose value is one slot per possible CPU.
+const PER_CPU_TYPES: [MapType; 4] = [
+    MapType::PerCpuHash,
+    MapType::PerCpuArray,
+    MapType::LruPerCpuHash,
+    MapType::PerCpuCgroupStorage,
+];
+
+const BPF_OBJ_GET_INFO_BY_FD: c_long = 15;
 const BPF_MAP_LOOKUP_BATCH: c_long = 24;
 const BPF_MAP_LOOKUP_AND_DELETE_BATCH: c_long = 25;
 const BPF_MAP_UPDATE_BATCH: c_long = 26;
@@ -71,6 +87,35 @@ struct BatchAttr {
     map_fd: u32,
     elem_flags: u64,
     flags: u64,
+}
+
+/// `union bpf_attr` as `BPF_OBJ_GET_INFO_BY_FD` reads it.
+#[repr(C)]
+#[derive(Default)]
+struct InfoAttr {
+    bpf_fd: u32,
+    info_len: u32,
+    info: u64,
+}
+
+/** The head of `struct bpf_map_info`, up to the sizes. The kernel fills as
+    much of its struct as `info_len` covers, so the tail is left out.
+*/
+#[repr(C)]
+#[derive(Default)]
+struct MapInfoHead {
+    map_type: u32,
+    id: u32,
+    key_size: u32,
+    value_size: u32,
+}
+
+/// The bytes the kernel copies per entry in a batch call on one map.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct EntrySize {
+    key: usize,
+    /// All of an entry's value: for a per-CPU map, every CPU's slot.
+    value: usize,
 }
 
 thread_local! {
@@ -228,6 +273,10 @@ pub fn pod_at<T: Pod>(buf: &[u8], i: usize) -> T {
 
     This is the form for decoders that fold per-CPU values straight out of
     the buffer; [`lookup`] is the typed one for plain maps.
+
+    `key_size` and `stride` must be the map's own, or the call fails with
+    `InvalidInput` before anything is read (a [`Gate`] takes that as a
+    one-off failure, so the caller's per-key path runs).
 */
 pub fn lookup_raw(
     fd: BorrowedFd<'_>,
@@ -236,12 +285,15 @@ pub fn lookup_raw(
     stride: usize,
     mut visit: impl FnMut(&[u8], &[u8], usize),
 ) -> io::Result<()> {
+    entry_size(fd)?.check(key_size, Some(stride))?;
     BUFS.with_borrow_mut(|(keys, vals)| {
         lookup_in(fd, op.cmd(), key_size, stride, keys, vals, &mut visit)
     })
 }
 
-/// [`lookup_raw`] over a plain (not per-CPU) map, one typed pair at a time.
+/** [`lookup_raw`] over a plain (not per-CPU) map, one typed pair at a
+    time. A per-CPU map is refused: its values are not one `V` each.
+*/
 pub fn lookup<K: Pod, V: Pod>(
     fd: BorrowedFd<'_>,
     op: Lookup,
@@ -335,12 +387,17 @@ fn lookup_in(
     entries were written: the kernel processes the keys in order and stops
     at the first failure, so a short count means `keys[..n]` are in and the
     map filled up at `keys[n]`. Panics when the slices differ in length.
+
+    `K` and `V` must have the map's key and value sizes (for a per-CPU
+    map, `V` is the whole entry: every CPU's slot), or the call fails with
+    `InvalidInput`.
 */
 pub fn update<K: Pod, V: Pod>(fd: BorrowedFd<'_>, keys: &[K], vals: &[V]) -> io::Result<usize> {
     assert_eq!(keys.len(), vals.len(), "batch update: one value per key");
     if keys.is_empty() {
         return Ok(0);
     }
+    entry_size(fd)?.check(size_of::<K>(), Some(size_of::<V>()))?;
     let mut attr = BatchAttr {
         keys: keys.as_ptr() as u64,
         values: vals.as_ptr() as u64,
@@ -366,8 +423,13 @@ pub fn update<K: Pod, V: Pod>(fd: BorrowedFd<'_>, keys: &[K], vals: &[V]) -> io:
     gone (ENOENT: a concurrent delete, an LRU eviction) is skipped and the
     call resumed after it, so one missing key never leaves the rest in
     place. Other errnos leave `count` untouched and go to the caller.
+    `K` must have the map's key size, or the call fails with `InvalidInput`.
 */
 pub fn delete<K: Pod>(fd: BorrowedFd<'_>, keys: &[K]) -> io::Result<usize> {
+    if keys.is_empty() {
+        return Ok(0);
+    }
+    entry_size(fd)?.check(size_of::<K>(), None)?;
     let mut keys = keys;
     let mut deleted = 0;
     while !keys.is_empty() {
@@ -391,15 +453,66 @@ pub fn delete<K: Pod>(fd: BorrowedFd<'_>, keys: &[K]) -> io::Result<usize> {
     Ok(deleted)
 }
 
-/// One `bpf(2)` batch command.
-fn bpf(cmd: c_long, attr: &mut BatchAttr) -> io::Result<()> {
-    /* Safety: attr, and every buffer it points into, outlive the call. */
+impl EntrySize {
+    /** What the kernel copies per entry of a map of `map_type` (a raw
+        `bpf_map_type`) with these sizes, on a host of `ncpus` possible
+        CPUs. Any type not in `PER_CPU_TYPES` counts as plain: the kernel
+        refuses a batch op on anything that is not an array or a hash
+        before it copies.
+    */
+    fn of(map_type: u32, key_size: u32, value_size: u32, ncpus: usize) -> Self {
+        let per_cpu = PER_CPU_TYPES.iter().any(|&t| t as u32 == map_type);
+        let value = value_size as usize;
+        Self {
+            key: key_size as usize,
+            value: if per_cpu { value.next_multiple_of(8) * ncpus } else { value },
+        }
+    }
+
+    /// Refuse a caller whose key size, or value size when it passes one,
+    /// is not the map's.
+    fn check(self, key: usize, value: Option<usize>) -> io::Result<()> {
+        if key == self.key && value.is_none_or(|value| value == self.value) {
+            return Ok(());
+        }
+        let asked = value.map_or_else(String::new, |value| format!(", value {value}"));
+        Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "batch op sized for key {key}{asked} bytes, but the map has key {} and value {} \
+                 bytes an entry",
+                self.key, self.value
+            ),
+        ))
+    }
+}
+
+/** The entry sizes of the map behind `fd`, from the kernel. An fd of some
+    other bpf object answers too, with its own struct read as a map's
+    (see `pins::pin_kind`); the batch command itself then fails on it
+    before copying anything.
+*/
+fn entry_size(fd: BorrowedFd<'_>) -> io::Result<EntrySize> {
+    let mut info = MapInfoHead::default();
+    let mut attr = InfoAttr {
+        bpf_fd: fd.as_raw_fd() as u32,
+        info_len: size_of::<MapInfoHead>() as u32,
+        info: &raw mut info as u64,
+    };
+    bpf(BPF_OBJ_GET_INFO_BY_FD, &mut attr)?;
+    Ok(EntrySize::of(info.map_type, info.key_size, info.value_size, possible_cpus()?))
+}
+
+/// One `bpf(2)` command over its member of `union bpf_attr`.
+fn bpf<A>(cmd: c_long, attr: &mut A) -> io::Result<()> {
+    /* Safety: attr, and every buffer it points into, outlive the call.
+       Callers pass a fully initialised attribute struct for `cmd`. */
     let rc = unsafe {
         libc::syscall(
             libc::SYS_bpf,
             cmd,
-            (attr as *mut BatchAttr).cast::<c_void>(),
-            size_of::<BatchAttr>() as c_uint,
+            (attr as *mut A).cast::<c_void>(),
+            size_of::<A>() as c_uint,
         )
     };
     if rc == 0 { Ok(()) } else { Err(io::Error::last_os_error()) }
@@ -416,6 +529,8 @@ fn ensure_len(buf: &mut Vec<u8>, len: usize) {
 
 #[cfg(test)]
 mod tests {
+    use std::fs::File;
+
     use super::*;
 
     #[test]
@@ -447,6 +562,53 @@ mod tests {
         /* A value over the whole budget is still read, one at a time. */
         assert_eq!(first_chunk(VALUES_BUDGET + 1), 1);
         assert_eq!(first_chunk(0), CHUNK);
+    }
+
+    /** A plain map copies its value size; a per-CPU one a rounded-up slot
+        per possible CPU, whatever the caller's buffer was sized for.
+    */
+    #[test]
+    fn entry_size_follows_the_map_type() {
+        let raw = |t: MapType| t as u32;
+        for plain in [MapType::Hash, MapType::Array, MapType::LruHash] {
+            assert_eq!(EntrySize::of(raw(plain), 4, 12, 48), EntrySize { key: 4, value: 12 });
+        }
+        for per_cpu in [MapType::PerCpuHash, MapType::PerCpuArray, MapType::LruPerCpuHash] {
+            assert_eq!(
+                EntrySize::of(raw(per_cpu), 4, 12, 48),
+                EntrySize { key: 4, value: 16 * 48 }
+            );
+        }
+        assert_eq!(EntrySize::of(u32::MAX, 8, 8, 48), EntrySize { key: 8, value: 8 });
+    }
+
+    #[test]
+    fn mismatched_sizes_are_refused() {
+        let plain = EntrySize::of(MapType::Hash as u32, 4, 8, 48);
+        assert!(plain.check(4, Some(8)).is_ok());
+        assert!(plain.check(4, None).is_ok());
+        /* The map's struct grew since this binary was built. */
+        let grown = EntrySize::of(MapType::Hash as u32, 4, 16, 48);
+        let err = grown.check(4, Some(8)).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(err.raw_os_error(), None, "a Gate must not read it as unsupported");
+        assert!(grown.check(8, Some(16)).is_err());
+        assert!(grown.check(8, None).is_err());
+        /* A per-CPU map read as a plain one, and with the right stride. */
+        let per_cpu = EntrySize::of(MapType::PerCpuHash as u32, 4, 8, 48);
+        assert!(per_cpu.check(4, Some(8)).is_err());
+        assert!(per_cpu.check(4, Some(percpu_slot::<u64>() * 48)).is_ok());
+    }
+
+    /// Not a bpf object: the info call fails and no batch command is issued.
+    #[test]
+    fn a_non_bpf_fd_is_refused_before_the_batch_call() {
+        let file = File::open("/proc/self/stat").unwrap();
+        let mut visited = false;
+        let res = lookup_raw(file.as_fd(), Lookup::Read, 4, 8, |_, _, _| visited = true);
+        assert!(res.is_err() && !visited);
+        assert!(update(file.as_fd(), &[1u32], &[2u64]).is_err());
+        assert!(delete(file.as_fd(), &[1u32]).is_err());
     }
 
     #[test]
