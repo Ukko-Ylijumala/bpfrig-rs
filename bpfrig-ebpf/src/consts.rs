@@ -26,6 +26,14 @@ pub const IPPROTO_TCP: u32 = 6;
 pub const IPPROTO_UDP: u32 = 17;
 pub const IPPROTO_SCTP: u32 = 132;
 
+/* Socket option levels and names, as the `int level` / `int optname` of a
+   setsockopt hook (linux/socket.h, linux/tcp.h, linux/tls.h). */
+pub const SOL_TCP: i32 = 6;
+pub const SOL_TLS: i32 = 282;
+pub const TCP_ULP: i32 = 31;
+pub const TLS_TX: i32 = 1;
+pub const TLS_RX: i32 = 2;
+
 /* Message flags (linux/socket.h). */
 pub const MSG_PEEK: u32 = 0x2;
 pub const MSG_DONTWAIT: u32 = 0x40;

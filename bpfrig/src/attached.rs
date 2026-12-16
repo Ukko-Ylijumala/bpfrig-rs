@@ -17,6 +17,8 @@ pub enum Attached {
     Missing { prog: &'static str, syms: &'static [&'static str] },
     /// An LSM program attached to its hook, link pinned.
     Lsm { prog: &'static str, hook: &'static str },
+    /// An fmod_ret program attached to a kernel function, link pinned.
+    FmodRet { prog: &'static str, func: &'static str },
 }
 
 impl Attached {
@@ -34,6 +36,7 @@ impl fmt::Display for Attached {
                 write!(f, "{prog} -> not attached ({} absent from {KALLSYMS})", syms.join(", "))
             }
             Self::Lsm { prog, hook } => write!(f, "{prog} -> lsm/{hook}"),
+            Self::FmodRet { prog, func } => write!(f, "{prog} -> fmod_ret/{func}"),
         }
     }
 }

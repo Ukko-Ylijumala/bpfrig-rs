@@ -31,10 +31,9 @@ use std::error::Error as StdError;
 use std::ffi::CString;
 use std::fmt;
 use std::fs;
-use std::io::{self, ErrorKind};
-use std::mem::size_of;
+use std::io::ErrorKind;
 use std::ops::Deref;
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
@@ -45,6 +44,7 @@ use nix::mount::{MsFlags, mount};
 use nix::sys::statfs::{BPF_FS_MAGIC, statfs};
 
 use crate::maps::map_in_use;
+use crate::sys::bpf_fd;
 
 pub const BPFFS: &str = "/sys/fs/bpf";
 /** Prefix of a link pin: `link_<symbol>` for a kprobe, `link_<name>`
@@ -86,16 +86,7 @@ pub fn pin_kind(path: &Path) -> Result<PinKind> {
     let c_path = CString::new(path.as_os_str().as_bytes())
         .with_context(|| format!("{shown}: a NUL in the path"))?;
     let mut attr = ObjGetAttr { pathname: c_path.as_ptr() as u64, bpf_fd: 0, file_flags: 0 };
-    /* Safety: `attr` is a valid, fully initialised BPF_OBJ_GET argument of
-       the size passed, and `c_path` outlives the call. */
-    let fd = unsafe {
-        libc::syscall(libc::SYS_bpf, BPF_OBJ_GET, &raw mut attr, size_of::<ObjGetAttr>())
-    };
-    if fd < 0 {
-        return Err(io::Error::last_os_error()).with_context(|| format!("opening {shown}"));
-    }
-    /* Safety: a fresh fd the kernel just returned, owned by nothing else. */
-    let fd = unsafe { OwnedFd::from_raw_fd(fd as i32) };
+    let fd = bpf_fd(BPF_OBJ_GET, &mut attr).with_context(|| format!("opening {shown}"))?;
     let info = fs::read_to_string(format!("/proc/self/fdinfo/{}", fd.as_raw_fd()))
         .with_context(|| format!("reading the fdinfo of {shown}"))?;
     Ok(kind_in_fdinfo(&info))

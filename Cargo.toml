@@ -14,6 +14,8 @@ publish = false
 anyhow = "1"
 aya = "0.14"
 aya-build = "0.2"
+# The version aya itself resolves: fmodret hands aya-obj types to aya's Btf.
+aya-obj = "0.3"
 aya-ebpf = "0.2"
 cargo_metadata = { version = "0.23", default-features = false }
 libc = "0.2"

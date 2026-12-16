@@ -41,7 +41,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use aya::Pod;
 use aya::maps::{Map, MapType};
 use aya::util::nr_cpus;
-use libc::{c_long, c_uint, c_void};
+use libc::c_long;
+
+use crate::sys::bpf;
 
 /// The kernel's internal `ENOTSUPP` (not in libc): a map type without the op.
 const ENOTSUPP: i32 = 524;
@@ -501,21 +503,6 @@ fn entry_size(fd: BorrowedFd<'_>) -> io::Result<EntrySize> {
     };
     bpf(BPF_OBJ_GET_INFO_BY_FD, &mut attr)?;
     Ok(EntrySize::of(info.map_type, info.key_size, info.value_size, possible_cpus()?))
-}
-
-/// One `bpf(2)` command over its member of `union bpf_attr`.
-fn bpf<A>(cmd: c_long, attr: &mut A) -> io::Result<()> {
-    /* Safety: attr, and every buffer it points into, outlive the call.
-       Callers pass a fully initialised attribute struct for `cmd`. */
-    let rc = unsafe {
-        libc::syscall(
-            libc::SYS_bpf,
-            cmd,
-            (attr as *mut A).cast::<c_void>(),
-            size_of::<A>() as c_uint,
-        )
-    };
-    if rc == 0 { Ok(()) } else { Err(io::Error::last_os_error()) }
 }
 
 /// Grow `buf` to at least `len` bytes; never shrinks, zero-fills only growth.

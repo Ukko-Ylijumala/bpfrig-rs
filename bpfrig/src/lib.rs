@@ -15,6 +15,9 @@
     - [`probes`]: kprobe tables and their attach loop.
     - [`lsm`]: the `bpf` LSM gate, LSM attach, and the boot persistence
       check.
+    - [`fmodret`]: an fmod_ret program on a `security_*` function, a
+      deny hook that needs neither the `bpf` LSM nor a reboot. aya has no
+      loader for it.
     - [`maps`]: pinned maps opened by their kernel type, the stale-pin
       test, the layout check for a reused pin, and per-CPU counters.
     - [`batch`]: `BPF_MAP_*_BATCH` reads, drains, updates and deletes.
@@ -31,6 +34,7 @@
 
 pub mod batch;
 pub mod btf;
+pub mod fmodret;
 pub mod host;
 pub mod loader;
 pub mod lsm;
@@ -42,6 +46,7 @@ pub mod probes;
 pub mod progs;
 
 mod attached;
+mod sys;
 
 pub use attached::Attached;
 pub use aya;

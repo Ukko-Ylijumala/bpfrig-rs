@@ -341,6 +341,69 @@ The comments drop their fleet-specific detail on the way in. The technical
 warning stays: `lsm=` replaces the built-in list, so leaving out apparmor
 silently disables LXC confinement.
 
+### fmodret: a deny hook without the bpf LSM
+
+Added 2026-12-17 for dirtywrap-guard (CVE-2026-145930), whose hosts could
+not be rebooted to get `bpf` into the LSM list.
+
+`BPF_MODIFY_RETURN` programs run on a function's BPF trampoline before the
+function. A non-zero return skips the function and is returned in its
+place. The verifier (`check_attach_modify_return()`, since 5.7; read in
+v6.8) accepts the attach on a function that is on the error-injection
+list **or whose name starts with `security_`**. The LSM entry functions
+are ordinary functions whether or not `bpf` is an active LSM, so this
+gives the same deny points as `lsm/<hook>` with no boot-time requirement.
+The earlier tools' READMEs say fmod_ret needs `ALLOW_ERROR_INJECTION`;
+that left out the `security_` half.
+
+```rust
+pub struct FmodRetTarget {
+    pub prog: &'static str,
+    pub func: &'static str,
+    pub pin: &'static str,
+}
+
+pub fn check_target(func: &str) -> Result<u32>;      // kallsyms + BTF, unprivileged
+pub fn trampolines_configured() -> bool;
+pub fn check_program(object: &[u8], prog: &str) -> Result<usize>; // for unit tests
+pub fn attach_fmod_ret(object: &[u8], ebpf: &Ebpf, target: &FmodRetTarget, pins: &PinTxn)
+    -> Result<Attached>;
+```
+
+aya 0.14 has no program type for it (`programs/mod.rs`: "not supported
+yet"), and its `FEntry::load` hard-codes the attach type, so the module
+loads the program itself:
+
+1. Parse the object again with aya-obj and relocate it (`relocate_maps`,
+   `relocate_calls`) against the fds of the maps the tool's `Ebpf` already
+   holds, matched by name. The program therefore shares the tool's maps
+   and its patched globals.
+2. `BPF_PROG_LOAD` as `BPF_PROG_TYPE_TRACING` with
+   `expected_attach_type = BPF_MODIFY_RETURN` and the function's vmlinux
+   BTF id. A rejected load is retried with a log buffer so the error
+   carries the verifier's reason.
+3. `BPF_RAW_TRACEPOINT_OPEN` for the link (what aya uses for fentry and
+   LSM), then `BPF_OBJ_PIN` through `PinTxn::pin_with`.
+
+Decisions:
+
+- The BPF side declares the program in an `fentry/<func>` section, the
+  one aya-obj parses. A section named `fmod_ret/` would fail the parse of
+  the whole object, for aya as well. The section is written by hand:
+  aya-ebpf's `#[fentry]` returns 0 whatever the function returns.
+- No program BTF or line info is passed. It costs source lines in
+  `bpftool prog dump`, and saves loading the object's BTF a second time.
+- The verdict of a previous fmod_ret program is not passed to the next
+  one as it is for LSM programs; `prev_verdict` does not apply.
+- Zero from the program runs the real `security_*` function, so the
+  active LSMs still decide. Non-zero skips them, which only ever denies.
+
+Not exercised under root as of this writing: the unit tests cover the
+attr layouts, the BTF lookup and the relocation, not the load itself.
+
+The raw `bpf(2)` wrapper that `batch` and `pins` each had moved to a
+private `sys` module, which this module shares.
+
 ### maps: pinned maps and counters
 
 Replaces:
@@ -585,7 +648,7 @@ tools don't build them.
 | `bump(map, slot)` for a per-CPU u64 array | 4 copies, each hard-wired to its own `STATS`. flood's `bump_u64` already takes the map as a parameter |
 | `prev_verdict(ctx, hook_args)`: the previous LSM verdict, which comes after the hook's own arguments | 3 LSM programs |
 | `atomic_inc_u64` / `atomic_inc_u32` via `atomic_xadd`, with a host fallback so a stable `cargo check` still builds. The bpfel `core` has no atomic read-modify-write | btr only. It moves anyway, so nobody has to work it out again |
-| `consts`: `AF_*`, `SOCK_*`, `MSG_*`, `IPPROTO_*`, errno and signal numbers | each crate spells out its own subset, with different integer types. Address families become `u16` (`sa_family_t`), widened where they are compared |
+| `consts`: `AF_*`, `SOCK_*`, `MSG_*`, `IPPROTO_*`, `SOL_*` and sockopt names, errno and signal numbers | each crate spells out its own subset, with different integer types. Address families become `u16` (`sa_family_t`), widened where they are compared |
 | `program!()` / `program!("Dual MIT/GPL")`: emits the `license` section static and the panic handler | 5 copies |
 
 The kernel checks the `license` string before it allows GPL-only helpers
